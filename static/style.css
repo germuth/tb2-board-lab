@@ -934,8 +934,22 @@ body.phone-preview-mode .app-shell {
 .hi-coord-tension {
   font-size: 0.71875rem; color: #7dd3fc; font-family: ui-monospace, SFMono-Regular, monospace; display: block; margin-top: 0.1875rem;
 }
+.hi-hold-name {
+  font-size: 0.875rem;
+  font-weight: 800;
+  color: #f8fafc;
+  margin-top: 0.25rem;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .hi-sub-row {
   font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; line-height: 1.35;
+}
+.hi-hold-name + .hi-sub-row {
+  margin-top: 0.125rem;
+  font-size: 0.71875rem;
 }
 .hi-step-btns {
   display: grid;

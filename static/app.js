@@ -89,6 +89,7 @@ const state = {
 
   holds: [],
   holdsByPid: {},
+  holdNamesByCode: {},
   climbs: [],
   climbsByUuid: {},
   filteredClimbs: [],
@@ -312,6 +313,40 @@ function showCatalogLoading(show, title = "Loading Tension Board 2 catalog...", 
 // ============================================================================
 // APP INITIALIZATION, CONFIG & FIRST-RUN BOARD SETUP WIZARD
 // ============================================================================
+async function loadHoldNames() {
+  try {
+    const res = await fetch("data/tb2_hold_names.json", { cache: "no-cache" });
+    if (!res.ok) return;
+    const data = await res.json();
+    const raw = (data && typeof data.holds === "object" && data.holds) ? data.holds : data;
+    const map = {};
+    for (const [k, v] of Object.entries(raw || {})) {
+      if (k.startsWith("_") || !v) continue;
+      const key = String(k).trim().toUpperCase();
+      map[key] = typeof v === "string" ? { name: v } : v;
+    }
+    state.holdNamesByCode = map;
+  } catch (_e) {}
+}
+
+function getHoldBaseCode(holdId) {
+  const u = String(holdId || "").trim().toUpperCase();
+  if (!u) return "";
+  if (/^\d+[LRS]$/.test(u)) return u.slice(0, -1);
+  if (u === "KFCL" || u === "KFCR") return "KFC";
+  if (u === "DWL" || u === "DWR") return "DW";
+  if (u === "WGL" || u === "WGR") return "WG";
+  if (u === "CWL" || u === "CWR") return "CW";
+  return u;
+}
+
+function getHoldNameInfo(hold) {
+  if (!hold || !hold.hold_id) return null;
+  const u = String(hold.hold_id).trim().toUpperCase();
+  const base = getHoldBaseCode(u);
+  return state.holdNamesByCode[u] || state.holdNamesByCode[base] || null;
+}
+
 async function initApp() {
   buildGradeScroller();
   renderWizardAnglePills();
@@ -323,7 +358,7 @@ async function initApp() {
     dateInput.value = getLocalTodayStr();
   }
 
-  await loadConfig();
+  await Promise.all([loadHoldNames(), loadConfig()]);
   await loadBetaAndLogs();
   renderTopNavbarBoardControls();
   renderListsSection();
@@ -2321,12 +2356,19 @@ function renderHoldInspector() {
   const { hold, role } = item;
   const rInfo = ROLE_INFO[role] || ROLE_INFO[6];
   const total = state.activeClimbHoldsSorted.length;
-  const moonSec = getHoldMoonSecondary(hold);
   const holdTitle = hold.hold_id ? escapeHtml(hold.hold_id) : `Hold #${hold.placement_id}`;
   const materialTxt = escapeHtml(hold.material || "Hold");
   const dirTxt = hold.direction
     ? `${escapeHtml(hold.direction)}${hold.degrees != null ? ` (${hold.degrees}°)` : ""}`
     : `Col ${escapeHtml(hold.col_str)}, Row ${escapeHtml(hold.row_str)}`;
+  const nameInfo = getHoldNameInfo(hold);
+  const commonName = nameInfo && nameInfo.name ? String(nameInfo.name).trim() : "";
+  const aliasTip = (nameInfo && Array.isArray(nameInfo.aliases) && nameInfo.aliases.length)
+    ? `${commonName} (also: ${nameInfo.aliases.join(", ")})`
+    : commonName;
+  const holdNameHtml = commonName
+    ? `<div class="hi-hold-name" title="${escapeHtml(aliasTip)}">${escapeHtml(commonName)}</div>`
+    : "";
 
   card.innerHTML = `
     <div class="hi-main-row">
@@ -2338,6 +2380,7 @@ function renderHoldInspector() {
           <span class="hi-role-tag" style="background:${rInfo.color}; color:${rInfo.textColor || '#fff'};">${rInfo.short} ${state.selectedInspectorIdx + 1}/${total}</span>
           <span class="hi-coord-tension-big" style="white-space:nowrap;">${escapeHtml(hold.col_str)},${escapeHtml(hold.row_str)}</span>
         </div>
+        ${holdNameHtml}
         <div class="hi-sub-row">
           <strong>${holdTitle}</strong> (${materialTxt})<br/>
           ${dirTxt}

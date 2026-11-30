@@ -1,0 +1,152 @@
+{
+  "_meta": {
+    "description": "Tension Board 2 (TB2) common hold names keyed by normalized base code (uppercase, L/R mirrored variants merged). Shared across Mirror and Spray layouts.",
+    "normalization": "Uppercase hold_id; numeric plastic codes strip trailing L/R/S (e.g. 43L/43R -> 43, 28S -> 28); mirrored wood pairs merge KFCL/KFCR -> KFC, DWL/DWR -> DW, WGL/WGR -> WG, CWL/CWR -> CW.",
+    "sources": [
+      "Tension Climbing Board Lords (Ep 1-11)",
+      "Tension Climbing Board Lore mini-series",
+      "Tension Climbing Behind the Boulders / TB2 Sessions / Building Classics / ASS or GAS",
+      "Tension Climbing official Hold Details tables (Mirror & Spray)"
+    ]
+  },
+  "holds": {
+    "1": {
+      "name": "The Ball",
+      "material": "Plastic"
+    },
+    "10": {
+      "name": "The Dumpster",
+      "material": "Plastic"
+    },
+    "11": {
+      "name": "The Flap",
+      "material": "Plastic"
+    },
+    "13": {
+      "name": "The Mustang",
+      "material": "Plastic"
+    },
+    "14": {
+      "name": "Hybrid Crimp",
+      "aliases": ["Hybrid Hold"],
+      "material": "Plastic"
+    },
+    "15": {
+      "name": "The Phoenix",
+      "material": "Plastic"
+    },
+    "20": {
+      "name": "Shark Fin",
+      "aliases": ["Shark Tooth"],
+      "material": "Plastic"
+    },
+    "24": {
+      "name": "The Duck Bill",
+      "material": "Plastic"
+    },
+    "28": {
+      "name": "The Pancake",
+      "aliases": ["The Dish", "The Disc"],
+      "material": "Plastic"
+    },
+    "30": {
+      "name": "The Mouse",
+      "aliases": ["The Mousepad"],
+      "material": "Plastic"
+    },
+    "39": {
+      "name": "Double Scoop Jug",
+      "material": "Plastic"
+    },
+    "43": {
+      "name": "The Goldfish",
+      "material": "Plastic"
+    },
+    "46": {
+      "name": "The Tufa Hold",
+      "material": "Plastic"
+    },
+    "50": {
+      "name": "The Beefy Pinch",
+      "material": "Plastic"
+    },
+    "57": {
+      "name": "The Dang Bar",
+      "material": "Plastic"
+    },
+    "58": {
+      "name": "The Damn Bar",
+      "material": "Plastic"
+    },
+    "66": {
+      "name": "The Bean",
+      "material": "Plastic"
+    },
+    "79": {
+      "name": "The Razor Blade",
+      "material": "Plastic",
+      "crop": "12x16"
+    },
+    "84": {
+      "name": "The Slot Hold",
+      "material": "Plastic",
+      "crop": "12x16"
+    },
+    "86": {
+      "name": "The Goddamn Bar",
+      "material": "Plastic",
+      "crop": "12x16"
+    },
+    "87": {
+      "name": "The Boomerang",
+      "material": "Plastic",
+      "crop": "12x16"
+    },
+    "88": {
+      "name": "The Meg",
+      "material": "Plastic",
+      "crop": "12x16"
+    },
+    "15D": {
+      "name": "15° Edge",
+      "material": "Wood"
+    },
+    "15M": {
+      "name": "15mm Edge",
+      "material": "Wood"
+    },
+    "20D": {
+      "name": "20° Edge",
+      "material": "Wood"
+    },
+    "30D": {
+      "name": "30° Edge",
+      "material": "Wood"
+    },
+    "BNP": {
+      "name": "The Brick Pinch",
+      "material": "Wood"
+    },
+    "CBL": {
+      "name": "The Cobble",
+      "material": "Wood"
+    },
+    "FLM": {
+      "name": "Flat Low-Texture Bar",
+      "material": "Wood"
+    },
+    "KFC": {
+      "name": "KFC",
+      "material": "Wood"
+    },
+    "SHLM": {
+      "name": "Schlim Bar",
+      "material": "Wood"
+    },
+    "SKT": {
+      "name": "The Skirt",
+      "aliases": ["Skirt Crimp"],
+      "material": "Wood"
+    }
+  }
+}
