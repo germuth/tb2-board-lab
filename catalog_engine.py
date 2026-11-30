@@ -12,8 +12,43 @@ import math
 import os
 import re
 import sqlite3
+import ssl
 import time
 import urllib.request
+
+_SSL_CONTEXT = None
+
+
+def get_ssl_context() -> ssl.SSLContext:
+    """Return an SSLContext backed by certifi or system CA roots (fixes Homebrew OpenSSL gaps on macOS)."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    cafile = None
+    try:
+        import certifi  # type: ignore
+
+        candidate = certifi.where()
+        if candidate and os.path.isfile(candidate):
+            cafile = candidate
+    except Exception:
+        pass
+    if not cafile:
+        for path in (
+            "/etc/ssl/cert.pem",
+            "/opt/homebrew/etc/openssl@3/cert.pem",
+            "/opt/homebrew/etc/ca-certificates/cert.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+        ):
+            if os.path.isfile(path):
+                cafile = path
+                break
+    _SSL_CONTEXT = (
+        ssl.create_default_context(cafile=cafile)
+        if cafile
+        else ssl.create_default_context()
+    )
+    return _SSL_CONTEXT
 
 # Empirical TB2 steepness scaling (~1.0 French difficulty unit per +5°).
 DIFF_STEP_PER_5_DEG = 1.00
@@ -323,11 +358,12 @@ def ensure_layout_db(
         return db_path
 
     # Fetch Boardsesh snapshot manifest.
+    ssl_ctx = get_ssl_context()
     manifest_req = urllib.request.Request(
         BOARDSESH_MANIFEST_URL,
         headers={"User-Agent": BOARDSESH_USER_AGENT},
     )
-    with urllib.request.urlopen(manifest_req, timeout=30) as resp:
+    with urllib.request.urlopen(manifest_req, timeout=30, context=ssl_ctx) as resp:
         manifest = json.loads(resp.read().decode("utf-8"))
 
     entries = manifest.get("entries", []) if isinstance(manifest, dict) else manifest
@@ -353,7 +389,7 @@ def ensure_layout_db(
             db_url,
             headers={"User-Agent": BOARDSESH_USER_AGENT},
         )
-        with urllib.request.urlopen(db_req, timeout=120) as resp:
+        with urllib.request.urlopen(db_req, timeout=120, context=ssl_ctx) as resp:
             raw = resp.read()
 
         # Handle gzip-compressed payload (standard) or raw SQLite defensively.

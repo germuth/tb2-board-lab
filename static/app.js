@@ -93,6 +93,7 @@ const state = {
   climbs: [],
   climbsByUuid: {},
   filteredClimbs: [],
+  climbListLimit: 180,
   activeClimbIdx: 0,
   activeClimb: null,
 
@@ -583,6 +584,7 @@ function updateDynamicCatalogLabels() {
   const hi = getHiAngle();
   const rangeTxt = getAngleRangeText();
   const meta = state.catalogMeta || {};
+  document.title = `TB2 Board Lab — ${lbl} @ ${ang}°`;
   const totalClimbs = meta.total_climbs ?? state.climbs.length;
   const strictCount = meta.strict_count ?? state.climbs.filter(c => getClimbTargetAscents(c) > 0).length;
   const classicsCount = meta.classics_count ?? state.climbs.filter(c => isClimbClassic(c)).length;
@@ -1146,9 +1148,6 @@ function updateFilteredClimbs() {
         const bMine = b.s.toLowerCase() === primaryLower ? 0 : 1;
         if (aMine !== bMine) return aMine - bMine;
       }
-      const aBeta = (state.betaByClimb[a.u]?.length || 0) > 0 ? 0 : 1;
-      const bBeta = (state.betaByClimb[b.u]?.length || 0) > 0 ? 0 : 1;
-      if (aBeta !== bBeta) return aBeta - bBeta;
       return bTgt - aTgt || bNb - aNb || (b.at || 0) - (a.at || 0);
     } else if (sortMode === "nearby") {
       return (bTgt + bNb) - (aTgt + aNb) || bTgt - aTgt || bNb - aNb || (b.at || 0) - (a.at || 0);
@@ -1167,6 +1166,12 @@ function updateFilteredClimbs() {
   });
 
   state.filteredClimbs = list;
+  state.climbListLimit = 180;
+  renderClimbList();
+}
+
+function loadMoreClimbs() {
+  state.climbListLimit = (state.climbListLimit || 180) + 180;
   renderClimbList();
 }
 
@@ -1193,7 +1198,8 @@ function renderClimbList() {
 
   const sentSet = new Set(state.logbook.filter(l => l.status === "sent").map(l => l.climb_uuid));
   const triedSet = new Set(state.logbook.filter(l => l.status === "attempt").map(l => l.climb_uuid));
-  const slice = state.filteredClimbs.slice(0, 180);
+  const limit = state.climbListLimit || 180;
+  const slice = state.filteredClimbs.slice(0, limit);
 
   if (slice.length === 0) {
     container.innerHTML = `
@@ -1205,7 +1211,7 @@ function renderClimbList() {
     return;
   }
 
-  container.innerHTML = slice.map(c => {
+  const cardsHtml = slice.map(c => {
     const isActive = state.activeClimb && state.activeClimb.u === c.u;
     const hasBeta = (state.betaByClimb[c.u]?.length || 0) > 0;
     const isSent = sentSet.has(c.u);
@@ -1238,6 +1244,13 @@ function renderClimbList() {
       </div>
     `;
   }).join("");
+
+  const remaining = state.filteredClimbs.length - slice.length;
+  const loadMoreHtml = remaining > 0
+    ? `<button class="btn-secondary-action" style="width:100%; margin:0.5rem 0 0.75rem;" onclick="loadMoreClimbs()">Show more climbs (${slice.length.toLocaleString()} of ${state.filteredClimbs.length.toLocaleString()})</button>`
+    : "";
+
+  container.innerHTML = cardsHtml + loadMoreHtml;
 }
 
 function openClimbBeta(uuid, evt) {

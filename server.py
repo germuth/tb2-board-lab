@@ -489,7 +489,7 @@ def aurora_login(username, password):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15, context=catalog_engine.get_ssl_context()) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             sess = data.get("session") or data.get("login") or data
             token = sess.get("token")
@@ -530,7 +530,7 @@ def aurora_sync_user_tables(username, token, user_id):
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=25, context=catalog_engine.get_ssl_context()) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
         put = raw.get("PUT", raw)
         for k in ("ascents", "bids", "circuits", "draft_climbs"):
@@ -560,7 +560,7 @@ def aurora_sync_user_tables(username, token, user_id):
             },
             method="GET",
         )
-        with urllib.request.urlopen(n_req, timeout=10) as n_resp:
+        with urllib.request.urlopen(n_req, timeout=10, context=catalog_engine.get_ssl_context()) as n_resp:
             n_data = json.loads(n_resp.read().decode("utf-8"))
             collected["notifications"] = n_data.get("notifications", [])
     except Exception:
@@ -1069,7 +1069,7 @@ def push_tick_to_aurora(entry):
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15, context=catalog_engine.get_ssl_context()) as resp:
             raw_resp = resp.read().decode("utf-8", "replace")
 
         saved_uuid = tick_uuid
@@ -1819,7 +1819,7 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
                         },
                         method="PUT",
                     )
-                    with urllib.request.urlopen(req, timeout=12) as r:
+                    with urllib.request.urlopen(req, timeout=12, context=catalog_engine.get_ssl_context()) as r:
                         r.read()
                     pushed_to_tension = True
                 except Exception:
