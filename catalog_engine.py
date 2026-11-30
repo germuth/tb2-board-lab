@@ -10,9 +10,11 @@ import gzip
 import json
 import math
 import os
+import pathlib
 import re
 import sqlite3
 import ssl
+import threading
 import time
 import urllib.request
 
@@ -1169,6 +1171,322 @@ def lookup_climbs_by_uuids(uuids, cache_dir: str) -> dict:
                 for orig_key in req_by_lower.get(low, [db_u]):
                     results[orig_key] = info
                 remaining_lowers.discard(low)
+        finally:
+            conn.close()
+
+    return results
+
+
+# ============================================================================
+# SHARED TENSION BETA LINKS SQLITE STORE (user_data/catalog_cache/tb2_beta_links.db)
+# ============================================================================
+
+BETA_LINKS_DB_FILENAME = "tb2_beta_links.db"
+BETA_LINKS_EPOCH = "1970-01-01 00:00:00.000000"
+_IG_SHORTCODE_RE = re.compile(
+    r"instagram\.com/(?:reel|p|tv)/([A-Za-z0-9_-]+)", re.IGNORECASE
+)
+_BETA_DB_LOCK = threading.RLock()
+
+
+def get_beta_links_db_path(cache_dir: str) -> str:
+    """Return the path to the local Tension beta_links SQLite cache."""
+    return os.path.join(cache_dir, BETA_LINKS_DB_FILENAME)
+
+
+def _extract_ig_shortcode(url: str) -> str:
+    m = _IG_SHORTCODE_RE.search(url or "")
+    return m.group(1) if m else ""
+
+
+def _open_beta_links_conn(db_path: str, readonly: bool = False) -> sqlite3.Connection:
+    if readonly:
+        # URI mode avoids creating an empty file or acquiring write locks on read paths.
+        uri = f"{pathlib.Path(db_path).resolve().as_uri()}?mode=ro"
+        try:
+            return sqlite3.connect(uri, uri=True, timeout=15.0)
+        except sqlite3.Error:
+            return sqlite3.connect(db_path, timeout=15.0)
+    conn = sqlite3.connect(db_path, timeout=15.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
+
+
+def _ensure_beta_links_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS beta_links (
+            climb_uuid TEXT NOT NULL,
+            climb_uuid_lower TEXT NOT NULL,
+            link TEXT NOT NULL,
+            ig_shortcode TEXT NOT NULL DEFAULT '',
+            foreign_username TEXT NOT NULL DEFAULT '',
+            angle INTEGER,
+            thumbnail TEXT NOT NULL DEFAULT '',
+            is_listed INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (climb_uuid_lower, link)
+        );
+        CREATE INDEX IF NOT EXISTS idx_beta_links_climb_uuid_lower
+            ON beta_links (climb_uuid_lower);
+        CREATE INDEX IF NOT EXISTS idx_beta_links_listed_climb
+            ON beta_links (is_listed, climb_uuid_lower);
+        CREATE TABLE IF NOT EXISTS sync_meta (
+            table_name TEXT PRIMARY KEY,
+            last_synchronized_at TEXT NOT NULL,
+            synced_at INTEGER NOT NULL DEFAULT 0,
+            total_rows INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+
+
+def get_beta_links_sync_meta(cache_dir: str) -> dict:
+    """Return sync cursor and row counts for tb2_beta_links.db without creating the file."""
+    default_meta = {
+        "exists": False,
+        "last_synchronized_at": BETA_LINKS_EPOCH,
+        "synced_at": 0,
+        "total_rows": 0,
+        "listed_rows": 0,
+    }
+    if not cache_dir:
+        return default_meta
+    db_path = get_beta_links_db_path(cache_dir)
+    if not os.path.isfile(db_path) or os.path.getsize(db_path) == 0:
+        return default_meta
+
+    with _BETA_DB_LOCK:
+        try:
+            conn = _open_beta_links_conn(db_path, readonly=True)
+        except sqlite3.Error:
+            return default_meta
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT last_synchronized_at, synced_at, total_rows
+                FROM sync_meta
+                WHERE table_name = 'beta_links'
+                """
+            )
+            row = cur.fetchone()
+            cur.execute(
+                "SELECT COUNT(*), SUM(CASE WHEN is_listed = 1 THEN 1 ELSE 0 END) FROM beta_links"
+            )
+            cnt_row = cur.fetchone() or (0, 0)
+            total_rows = int(cnt_row[0] or 0)
+            listed_rows = int(cnt_row[1] or 0)
+            return {
+                "exists": True,
+                "last_synchronized_at": (row[0] if row and row[0] else BETA_LINKS_EPOCH),
+                "synced_at": int(row[1] or 0) if row else 0,
+                "total_rows": total_rows,
+                "listed_rows": listed_rows,
+            }
+        except sqlite3.Error:
+            return default_meta
+        finally:
+            conn.close()
+
+
+def upsert_beta_links(
+    cache_dir: str,
+    rows: list,
+    last_synchronized_at: str = None,
+) -> dict:
+    """Atomically upsert Tension beta_links rows and update the sync cursor."""
+    os.makedirs(cache_dir, exist_ok=True)
+    db_path = get_beta_links_db_path(cache_dir)
+
+    batch = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        cu_raw = str(r.get("climb_uuid") or "").strip()
+        link = str(r.get("link") or "").strip()
+        if not cu_raw or not link:
+            continue
+        cu_low = cu_raw.lower()
+        sc = _extract_ig_shortcode(link)
+        f_user = str(r.get("foreign_username") or "").strip().lstrip("@")
+        raw_angle = r.get("angle")
+        angle_val = None
+        if raw_angle is not None and str(raw_angle).strip() != "":
+            try:
+                angle_val = int(round(float(raw_angle)))
+            except (ValueError, TypeError):
+                angle_val = None
+        thumb = str(r.get("thumbnail") or "").strip()
+        is_listed = 0 if r.get("is_listed") is False or r.get("is_listed") == 0 else 1
+        created_at = str(r.get("created_at") or "").strip()
+        updated_at = str(r.get("updated_at") or "").strip()
+        batch.append(
+            (
+                cu_raw,
+                cu_low,
+                link,
+                sc,
+                f_user,
+                angle_val,
+                thumb,
+                is_listed,
+                created_at,
+                updated_at,
+            )
+        )
+
+    with _BETA_DB_LOCK:
+        conn = _open_beta_links_conn(db_path, readonly=False)
+        try:
+            _ensure_beta_links_schema(conn)
+            with conn:
+                if batch:
+                    conn.executemany(
+                        """
+                        INSERT INTO beta_links (
+                            climb_uuid, climb_uuid_lower, link, ig_shortcode,
+                            foreign_username, angle, thumbnail, is_listed,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(climb_uuid_lower, link) DO UPDATE SET
+                            climb_uuid = excluded.climb_uuid,
+                            ig_shortcode = excluded.ig_shortcode,
+                            foreign_username = excluded.foreign_username,
+                            angle = excluded.angle,
+                            thumbnail = excluded.thumbnail,
+                            is_listed = excluded.is_listed,
+                            created_at = CASE
+                                WHEN excluded.created_at != '' THEN excluded.created_at
+                                ELSE beta_links.created_at
+                            END,
+                            updated_at = excluded.updated_at
+                        """,
+                        batch,
+                    )
+
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT COUNT(*), SUM(CASE WHEN is_listed = 1 THEN 1 ELSE 0 END) FROM beta_links"
+                )
+                cnt_row = cur.fetchone() or (0, 0)
+                total_rows = int(cnt_row[0] or 0)
+                listed_rows = int(cnt_row[1] or 0)
+
+                cursor_to_save = last_synchronized_at
+                if not cursor_to_save:
+                    cur.execute(
+                        "SELECT last_synchronized_at FROM sync_meta WHERE table_name = 'beta_links'"
+                    )
+                    prev = cur.fetchone()
+                    cursor_to_save = prev[0] if (prev and prev[0]) else BETA_LINKS_EPOCH
+
+                conn.execute(
+                    """
+                    INSERT INTO sync_meta (table_name, last_synchronized_at, synced_at, total_rows)
+                    VALUES ('beta_links', ?, ?, ?)
+                    ON CONFLICT(table_name) DO UPDATE SET
+                        last_synchronized_at = excluded.last_synchronized_at,
+                        synced_at = excluded.synced_at,
+                        total_rows = excluded.total_rows
+                    """,
+                    (cursor_to_save, int(time.time()), total_rows),
+                )
+            return {
+                "upserted": len(batch),
+                "total_rows": total_rows,
+                "listed_rows": listed_rows,
+                "last_synchronized_at": cursor_to_save,
+            }
+        finally:
+            conn.close()
+
+
+def query_beta_links_for_climbs(
+    climb_uuids, cache_dir: str, only_listed: bool = True
+) -> dict:
+    """Query synced Tension beta_links for a collection of climb UUIDs.
+
+    Returns a dict keyed by lowercase climb_uuid -> list of row dicts.
+    Returns {} cleanly if tb2_beta_links.db does not exist yet.
+    """
+    if not climb_uuids or not cache_dir:
+        return {}
+    db_path = get_beta_links_db_path(cache_dir)
+    if not os.path.isfile(db_path) or os.path.getsize(db_path) == 0:
+        return {}
+
+    wanted = {str(u).strip().lower() for u in climb_uuids if u and str(u).strip()}
+    if not wanted:
+        return {}
+
+    results = {}
+    with _BETA_DB_LOCK:
+        try:
+            conn = _open_beta_links_conn(db_path, readonly=True)
+        except sqlite3.Error:
+            return {}
+        try:
+            cur = conn.cursor()
+            listed_clause = "WHERE is_listed = 1" if only_listed else ""
+
+            if len(wanted) <= 1500:
+                wanted_list = list(wanted)
+                chunk_size = 400
+                for i in range(0, len(wanted_list), chunk_size):
+                    chunk = wanted_list[i : i + chunk_size]
+                    placeholders = ",".join("?" for _ in chunk)
+                    sql = (
+                        "SELECT climb_uuid, climb_uuid_lower, link, ig_shortcode, "
+                        "foreign_username, angle, thumbnail, created_at, updated_at "
+                        "FROM beta_links "
+                        f"WHERE {'is_listed = 1 AND ' if only_listed else ''}"
+                        f"climb_uuid_lower IN ({placeholders})"
+                    )
+                    cur.execute(sql, chunk)
+                    for row in cur.fetchall():
+                        cu_low = row[1]
+                        results.setdefault(cu_low, []).append(
+                            {
+                                "climb_uuid": row[0],
+                                "climb_uuid_lower": cu_low,
+                                "link": row[2],
+                                "ig_shortcode": row[3],
+                                "foreign_username": row[4],
+                                "angle": row[5],
+                                "thumbnail": row[6],
+                                "created_at": row[7],
+                                "updated_at": row[8],
+                            }
+                        )
+            else:
+                sql = (
+                    "SELECT climb_uuid, climb_uuid_lower, link, ig_shortcode, "
+                    "foreign_username, angle, thumbnail, created_at, updated_at "
+                    f"FROM beta_links {listed_clause}"
+                )
+                cur.execute(sql)
+                for row in cur.fetchall():
+                    cu_low = row[1]
+                    if cu_low not in wanted:
+                        continue
+                    results.setdefault(cu_low, []).append(
+                        {
+                            "climb_uuid": row[0],
+                            "climb_uuid_lower": cu_low,
+                            "link": row[2],
+                            "ig_shortcode": row[3],
+                            "foreign_username": row[4],
+                            "angle": row[5],
+                            "thumbnail": row[6],
+                            "created_at": row[7],
+                            "updated_at": row[8],
+                        }
+                    )
+        except sqlite3.Error:
+            return {}
         finally:
             conn.close()
 

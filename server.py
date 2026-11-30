@@ -1,6 +1,7 @@
 import argparse
 import base64
 import datetime
+import hashlib
 import http.server
 import json
 import os
@@ -567,6 +568,300 @@ def aurora_sync_user_tables(username, token, user_id):
         pass
 
     return collected
+
+
+def _normalize_beta_url(url):
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    raw = raw.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    return raw.lower()
+
+
+def aurora_sync_beta_links(token, max_pages=100):
+    """Incrementally syncs shared Tension beta_links into user_data/catalog_cache/tb2_beta_links.db."""
+    if not token:
+        raise ValueError("Missing Tension session token")
+
+    meta_before = catalog_engine.get_beta_links_sync_meta(CATALOG_CACHE_DIR)
+    cursor = meta_before.get("last_synchronized_at") or catalog_engine.BETA_LINKS_EPOCH
+    ssl_ctx = catalog_engine.get_ssl_context()
+
+    total_synced = 0
+    pages = 0
+    final_stats = meta_before
+
+    for _ in range(max_pages):
+        pages += 1
+        payload = urllib.parse.urlencode({"beta_links": cursor}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{TENSION_WEB_HOST}/sync",
+            data=payload,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "User-Agent": TENSION_USER_AGENT,
+                "Cookie": f"token={token}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25, context=ssl_ctx) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+
+        put = raw.get("PUT", raw) if isinstance(raw, dict) else {}
+        rows = put.get("beta_links") or []
+        if not isinstance(rows, list):
+            rows = []
+
+        new_cursor = None
+        for ss in put.get("shared_syncs", raw.get("shared_syncs", []) if isinstance(raw, dict) else []):
+            if isinstance(ss, dict) and ss.get("table_name") == "beta_links":
+                lsync = (ss.get("last_synchronized_at") or "").strip()
+                if lsync:
+                    new_cursor = lsync
+                    break
+
+        next_cursor = new_cursor or cursor
+        if rows or new_cursor or not meta_before.get("exists"):
+            final_stats = catalog_engine.upsert_beta_links(
+                CATALOG_CACHE_DIR,
+                rows,
+                last_synchronized_at=next_cursor,
+            )
+            total_synced += int(final_stats.get("upserted", 0))
+
+        complete = bool(
+            (isinstance(raw, dict) and raw.get("_complete"))
+            or (isinstance(put, dict) and put.get("_complete"))
+        )
+        if complete:
+            cursor = next_cursor
+            break
+        if not new_cursor or new_cursor == cursor or not rows:
+            cursor = next_cursor
+            break
+        cursor = new_cursor
+
+    return {
+        "ok": True,
+        "beta_links_synced": total_synced,
+        "beta_links_total": int(final_stats.get("listed_rows", 0)),
+        "pages": pages,
+        "last_synchronized_at": cursor,
+    }
+
+
+def sync_beta_links_safe(sessions_or_token):
+    """Best-effort incremental beta_links sync that never fails the outer Tension sync."""
+    tokens = []
+    if isinstance(sessions_or_token, str):
+        if sessions_or_token.strip():
+            tokens.append(sessions_or_token.strip())
+    elif isinstance(sessions_or_token, dict):
+        for info in sessions_or_token.values():
+            if isinstance(info, dict) and info.get("token"):
+                tokens.append(str(info["token"]).strip())
+
+    last_err = ""
+    for tok in tokens:
+        try:
+            return aurora_sync_beta_links(tok)
+        except Exception as e:
+            last_err = str(e)
+
+    meta = catalog_engine.get_beta_links_sync_meta(CATALOG_CACHE_DIR)
+    return {
+        "ok": False,
+        "beta_links_synced": 0,
+        "beta_links_total": int(meta.get("listed_rows", 0)),
+        "last_synchronized_at": meta.get("last_synchronized_at", catalog_engine.BETA_LINKS_EPOCH),
+        "error": last_err or "No Tension session available for beta_links sync",
+    }
+
+
+def merge_shared_beta_links(local_beta_by_climb, climbs_by_lower, active_angle=45, primary_user=""):
+    """Merge synced Tension beta_links matching active board climbs into a fresh beta_by_climb dict.
+
+    Preserves all local/user-uploaded entries first and deduplicates by Instagram shortcode
+    (exact case) or normalized URL. Never mutates local_beta_by_climb.
+    """
+    merged = {}
+    seen_shortcodes = {}
+    seen_urls = {}
+
+    if isinstance(local_beta_by_climb, dict):
+        for raw_cu, entries in local_beta_by_climb.items():
+            if not raw_cu or not isinstance(entries, list):
+                continue
+            cu_low = str(raw_cu).strip().lower()
+            canon_climb = climbs_by_lower.get(cu_low) if climbs_by_lower else None
+            out_key = canon_climb["u"] if canon_climb else str(raw_cu)
+            bucket = merged.setdefault(out_key, [])
+            sc_set = seen_shortcodes.setdefault(cu_low, set())
+            url_set = seen_urls.setdefault(cu_low, set())
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                bucket.append(item)
+                sc = (item.get("ig_shortcode") or extract_ig_shortcode(item.get("ig_url") or "")).strip()
+                if sc:
+                    sc_set.add(sc)
+                norm_u = _normalize_beta_url(item.get("ig_url") or "")
+                if norm_u:
+                    url_set.add(norm_u)
+
+    if not climbs_by_lower:
+        return merged
+
+    shared_by_low = catalog_engine.query_beta_links_for_climbs(
+        climbs_by_lower.keys(),
+        CATALOG_CACHE_DIR,
+        only_listed=True,
+    )
+    if not shared_by_low:
+        return merged
+
+    primary_low = (primary_user or "").strip().lstrip("@").lower()
+    t_ang = int(active_angle or 45)
+
+    for cu_low, rows in shared_by_low.items():
+        c = climbs_by_lower.get(cu_low)
+        if not c:
+            continue
+        c_uuid = c["u"]
+        c_grade = c.get("g", "V0")
+        bucket = merged.setdefault(c_uuid, [])
+        sc_set = seen_shortcodes.setdefault(cu_low, set())
+        url_set = seen_urls.setdefault(cu_low, set())
+
+        # Sort closest to active angle first; newest created_at breaks ties (Timsort is stable).
+        ordered_rows = sorted(
+            rows,
+            key=lambda r: r.get("created_at") or "",
+            reverse=True,
+        )
+        ordered_rows.sort(
+            key=lambda r: (
+                0 if r.get("angle") == t_ang else 1,
+                0 if r.get("angle") is not None else 1,
+                abs(int(r["angle"]) - t_ang) if r.get("angle") is not None else 999,
+            ),
+        )
+
+        for r in ordered_rows:
+            link = (r.get("link") or "").strip()
+            if not link:
+                continue
+            sc = (r.get("ig_shortcode") or extract_ig_shortcode(link)).strip()
+            norm_u = _normalize_beta_url(link)
+            if (sc and sc in sc_set) or (norm_u and norm_u in url_set):
+                continue
+            if sc:
+                sc_set.add(sc)
+            if norm_u:
+                url_set.add(norm_u)
+
+            handle_raw = (r.get("foreign_username") or "").strip().lstrip("@")
+            climber_handle = f"@{handle_raw}" if handle_raw else "@tension_community"
+            r_angle = r.get("angle")
+            angle_val = int(r_angle) if r_angle is not None else t_ang
+            angle_lbl = f"{int(r_angle)}°" if r_angle is not None else "Tension"
+            is_mine = bool(primary_low and handle_raw and handle_raw.lower() == primary_low)
+            id_suffix = sc or hashlib.md5(norm_u.encode("utf-8")).hexdigest()[:10]
+
+            bucket.append({
+                "id": f"aurora_{c_uuid}_{id_suffix}",
+                "climb_uuid": c_uuid,
+                "climber": climber_handle,
+                "is_mine": is_mine,
+                "angle": angle_val,
+                "grade": c_grade,
+                "title": f"{climber_handle} @ {angle_lbl}",
+                "ig_url": link,
+                "ig_shortcode": sc,
+                "video_src": "",
+                "raw_src": "",
+                "trim_start": 0.0,
+                "trim_end": 0.0,
+                "caption": "",
+                "notes": (
+                    f"Community Instagram beta logged at {angle_lbl}"
+                    if r_angle is not None
+                    else "Community Instagram beta synced from Tension"
+                ),
+                "created_at": (r.get("created_at") or "")[:10],
+                "source": "tension_beta_links",
+            })
+
+    return merged
+
+
+def compute_top_beta_leaderboard(merged_beta_by_climb, climbs_by_lower):
+    """Build top-25 beta contributor leaderboard rows scoped to the active board."""
+    if not isinstance(merged_beta_by_climb, dict) or not climbs_by_lower:
+        return []
+    counts = {}
+    display_name = {}
+    for cu, entries in merged_beta_by_climb.items():
+        if not cu or str(cu).lower() not in climbs_by_lower or not isinstance(entries, list):
+            continue
+        for b in entries:
+            if not isinstance(b, dict):
+                continue
+            raw_climber = str(b.get("climber") or "").strip()
+            # Strip trailing " (Uploaded Clip)" label if present
+            raw_climber = re.sub(r"\s*\([^)]*\)\s*$", "", raw_climber).strip().lstrip("@")
+            if not raw_climber or raw_climber.lower() == "tension_community":
+                continue
+            low = raw_climber.lower()
+            counts[low] = counts.get(low, 0) + 1
+            if low not in display_name:
+                display_name[low] = raw_climber
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:25]
+    return [
+        {"username": display_name[low], "reels_count": cnt, "beta_reels": cnt}
+        for low, cnt in ranked
+    ]
+
+
+def build_client_state(st=None, layout_id=None, size_id=None, angle=None):
+    """Return client-facing state with active-board Tension beta_links merged (without modifying state.json)."""
+    st_raw = st if st is not None else load_state()
+    out = dict(st_raw)
+    beta_meta = catalog_engine.get_beta_links_sync_meta(CATALOG_CACHE_DIR)
+    out["beta_sync_meta"] = beta_meta
+
+    if not (beta_meta.get("exists") and beta_meta.get("listed_rows", 0) > 0):
+        return out
+
+    cfg = load_config()
+    eff_cfg = dict(cfg)
+    if layout_id is not None:
+        eff_cfg["layout_id"] = int(layout_id)
+    if size_id is not None:
+        eff_cfg["size_id"] = int(size_id)
+    if angle is not None:
+        eff_cfg["angle"] = _clamp_angle(angle, cfg["angle"])
+
+    lid = eff_cfg["layout_id"]
+    sid = eff_cfg["size_id"]
+    ang = eff_cfg["angle"]
+
+    # Avoid triggering a surprise Boardsesh DB download inside /api/state on cold start.
+    layout_db_path = os.path.join(CATALOG_CACHE_DIR, f"tb2_layout_{lid}.db")
+    with _CATALOG_LOCK:
+        has_mem_catalog = (lid, sid, ang) in _CATALOG_MEM_CACHE
+    if not has_mem_catalog and not (os.path.isfile(layout_db_path) and os.path.getsize(layout_db_path) > 0):
+        return out
+
+    climbs_by_lower, _, _, _, _ = get_active_catalog_index(cfg=eff_cfg, st=st_raw)
+    out["beta_by_climb"] = merge_shared_beta_links(
+        st_raw.get("beta_by_climb") or {},
+        climbs_by_lower,
+        active_angle=ang,
+        primary_user=st_raw.get("primary_user") or "",
+    )
+    return out
 
 
 def _ensure_watchlist_user(st, username, role="Followed on Tension", is_me=False):
@@ -1279,20 +1574,39 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
             lid = _parse_optional_int(qs, "layout_id")
             sid = _parse_optional_int(qs, "size_id")
             ang = _parse_optional_int(qs, "angle")
+            eff_lid = lid if lid is not None else cfg["layout_id"]
+            eff_sid = sid if sid is not None else cfg["size_id"]
+            eff_ang = ang if ang is not None else cfg["angle"]
             try:
                 catalog = get_or_build_catalog(
-                    layout_id=lid if lid is not None else cfg["layout_id"],
-                    size_id=sid if sid is not None else cfg["size_id"],
-                    angle=ang if ang is not None else cfg["angle"],
+                    layout_id=eff_lid,
+                    size_id=eff_sid,
+                    angle=eff_ang,
                 )
                 lb = _normalize_leaderboard(catalog.get("leaderboard"))
+                if not lb.get("top_beta"):
+                    st_raw = load_state()
+                    climbs = catalog.get("climbs") or []
+                    climbs_by_lower = {(x.get("u") or "").lower(): x for x in climbs if x.get("u")}
+                    merged_beta = merge_shared_beta_links(
+                        st_raw.get("beta_by_climb") or {},
+                        climbs_by_lower,
+                        active_angle=eff_ang,
+                        primary_user=st_raw.get("primary_user") or "",
+                    )
+                    top_beta = compute_top_beta_leaderboard(merged_beta, climbs_by_lower)
+                    lb["top_beta"] = top_beta
+                    lb["top_beta_10x8"] = top_beta
                 self._send_json(200, lb)
             except Exception:
                 self._send_json(200, _normalize_leaderboard({}))
             return
 
         if parsed.path == "/api/state":
-            self._send_json(200, load_state())
+            lid = _parse_optional_int(qs, "layout_id")
+            sid = _parse_optional_int(qs, "size_id")
+            ang = _parse_optional_int(qs, "angle")
+            self._send_json(200, build_client_state(layout_id=lid, size_id=sid, angle=ang))
             return
 
         if parsed.path == "/api/ig-video":
@@ -1505,7 +1819,7 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
             }
             st.setdefault("beta_by_climb", {}).setdefault(climb_uuid, []).insert(0, entry)
             save_state(st)
-            self._send_json(200, {"ok": True, "entry": entry, "state": load_state()})
+            self._send_json(200, {"ok": True, "entry": entry, "state": build_client_state(st)})
             return
 
         if parsed.path == "/api/log":
@@ -1557,7 +1871,7 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
 
             st.setdefault("logbook", []).insert(0, entry)
             save_state(st)
-            self._send_json(200, {"ok": True, "entry": entry, "push": push_res, "state": load_state()})
+            self._send_json(200, {"ok": True, "entry": entry, "push": push_res, "state": build_client_state(st)})
             return
 
         if parsed.path == "/api/log/update":
@@ -1602,7 +1916,7 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
                         target["climbed_at"] = push_res["climbed_at"]
 
             save_state(st)
-            self._send_json(200, {"ok": True, "entry": target, "push": push_res, "state": load_state()})
+            self._send_json(200, {"ok": True, "entry": target, "push": push_res, "state": build_client_state(st)})
             return
 
         if parsed.path == "/api/aurora/connect":
@@ -1643,13 +1957,18 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
                 stats = apply_aurora_sync_to_state(st, username, user_id, collected)
                 push_stats = push_pending_logs_to_aurora(st, username)
                 stats.update(push_stats)
+                beta_res = sync_beta_links_safe(token)
+                stats["beta_links_synced"] = int(beta_res.get("beta_links_synced", 0))
+                stats["beta_links_total"] = int(beta_res.get("beta_links_total", 0))
+                if not beta_res.get("ok") and beta_res.get("error"):
+                    stats["beta_links_error"] = beta_res["error"]
                 save_state(st)
                 self._send_json(200, {
                     "ok": True,
                     "username": username,
                     "user_id": user_id,
                     "stats": stats,
-                    "state": load_state(),
+                    "state": build_client_state(),
                 })
             except Exception as e:
                 save_state(st)
@@ -1658,7 +1977,7 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
                     "username": username,
                     "user_id": user_id,
                     "warning": str(e),
-                    "state": load_state(),
+                    "state": build_client_state(),
                 })
             return
 
@@ -1678,11 +1997,11 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(200, {
                 "ok": True,
                 "disconnected": removed,
-                "state": load_state(),
+                "state": build_client_state(),
             })
             return
 
-        if parsed.path == "/api/aurora/sync":
+        if parsed.path in ("/api/aurora/sync", "/api/sync-tension"):
             sessions = load_sessions()
             if not sessions:
                 self._send_json(400, {"ok": False, "error": "No Tension account connected yet."})
@@ -1706,17 +2025,28 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
                 total_failed += p_res["failed_logs"]
                 push_errors.extend(p_res["errors"])
                 info["last_sync"] = time.strftime("%Y-%m-%d %H:%M")
+
+            beta_res = sync_beta_links_safe(sessions)
+            beta_links_synced = int(beta_res.get("beta_links_synced", 0))
+            beta_links_total = int(beta_res.get("beta_links_total", 0))
+            beta_links_error = "" if beta_res.get("ok") else str(beta_res.get("error") or "")
+
             save_sessions(sessions)
             save_state(st)
-            self._send_json(200, {
+            resp_payload = {
                 "ok": True,
                 "pushed_logs": total_pushed,
                 "failed_logs": total_failed,
                 "push_errors": push_errors,
                 "added_logs": total_added,
                 "synced_circuits": total_circuits,
-                "state": load_state(),
-            })
+                "beta_links_synced": beta_links_synced,
+                "beta_links_total": beta_links_total,
+                "state": build_client_state(),
+            }
+            if beta_links_error:
+                resp_payload["beta_links_error"] = beta_links_error
+            self._send_json(200, resp_payload)
             return
 
         if parsed.path == "/api/lists":
@@ -1770,7 +2100,7 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
                         break
 
             save_state(st)
-            self._send_json(200, {"ok": True, "state": load_state()})
+            self._send_json(200, {"ok": True, "state": build_client_state(st)})
             return
 
         if parsed.path == "/api/draft-climb":
@@ -1888,7 +2218,7 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
                 "ok": True,
                 "climb": new_climb,
                 "pushed_to_tension": pushed_to_tension,
-                "state": load_state(),
+                "state": build_client_state(st),
             })
             return
 
@@ -1902,7 +2232,7 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
             elif action == "remove" and uname:
                 st["watchlist"] = [w for w in wl if w.get("username", "").lower() != uname.lower() or w.get("is_me")]
             save_state(st)
-            self._send_json(200, {"ok": True, "state": load_state()})
+            self._send_json(200, {"ok": True, "state": build_client_state(st)})
             return
 
         if parsed.path == "/api/upload-video":
@@ -1980,7 +2310,7 @@ class BoardLabHandler(http.server.SimpleHTTPRequestHandler):
                 "trim_start": info["trim_start"],
                 "trim_end": info["trim_end"],
                 "caption": caption,
-                "state": load_state() if payload.get("save_to_climb") else None,
+                "state": build_client_state() if payload.get("save_to_climb") else None,
             })
             return
 

@@ -457,7 +457,9 @@ async function loadCatalogAndRefresh() {
   );
   try {
     await loadCatalog();
-    await loadLeaderboards();
+    if (!state.isStaticDemo) {
+      await Promise.all([loadLeaderboards(), loadBetaAndLogs()]);
+    }
     updateBetaChipCount();
     applyBoardGeometryAndLayers();
     renderTopNavbarBoardControls();
@@ -571,9 +573,6 @@ async function onQuickAngleChange(val) {
     });
   } catch (_e) {}
   await loadCatalogAndRefresh();
-  await loadBetaAndLogs();
-  renderListsSection();
-  renderLogbookSection();
   showToast(`📐 Switched wall angle to ${newAngle}°`);
 }
 
@@ -802,9 +801,6 @@ async function completeBoardSetup(shouldConnectTension) {
 
     closeBoardSetupWizard();
     await loadCatalogAndRefresh();
-    await loadBetaAndLogs();
-    renderListsSection();
-    renderLogbookSection();
     showToast(`✓ Board ready: ${getActiveBoardLabel()} @ ${getActiveAngle()}°!`);
   } catch (err) {
     if (statusEl) {
@@ -831,7 +827,13 @@ async function loadBetaAndLogs() {
     return;
   }
   try {
-    const res = await fetch("/api/state");
+    const cfg = state.boardConfig || DEFAULT_BOARD_CONFIG;
+    const q = new URLSearchParams({
+      layout_id: String(cfg.layout_id ?? 11),
+      size_id: String(cfg.size_id ?? 9),
+      angle: String(cfg.angle ?? 45),
+    });
+    const res = await fetch(`/api/state?${q.toString()}`);
     if (res.ok) {
       const data = await res.json();
       applyServerState(data);
@@ -4093,20 +4095,25 @@ async function submitAuroraLogin() {
     applyServerState(data.state);
     state.selectedClimber = username;
     document.getElementById("aurora-login-pass").value = "";
+    await loadLeaderboards();
     updateDynamicCatalogLabels();
     renderListsSection();
     renderLogbookSection();
     renderClimbList();
+    renderHeaderActiveClimb();
+    renderBetaAndComparator();
 
     const addedLogs = data.stats?.added_logs || 0;
     const pushedLogs = data.stats?.pushed_logs || 0;
     const syncedCircuits = data.stats?.synced_circuits || 0;
+    const betaSynced = data.stats?.beta_links_synced || 0;
+    const betaSuffix = betaSynced > 0 ? ` · ${betaSynced.toLocaleString()} beta links` : "";
     if (msg) {
       msg.style.color = "#86efac";
-      msg.textContent = `✓ Connected @${username}! Pushed ${pushedLogs} local logs & pulled ${addedLogs} new logs (${syncedCircuits} circuits).`;
+      msg.textContent = `✓ Connected @${username}! Pushed ${pushedLogs} local logs & pulled ${addedLogs} new logs (${syncedCircuits} circuits${betaSuffix}).`;
     }
     if (btn) btn.textContent = "🔄 Connect & Sync Tension Profile";
-    showToast(`✓ Connected @${username} — pushed ${pushedLogs} local logs & pulled ${addedLogs} new logs!`);
+    showToast(`✓ Connected @${username} — pushed ${pushedLogs} logs, pulled ${addedLogs} logs${betaSuffix}!`);
     setTimeout(() => closeAuroraSyncModal(), 1200);
   } catch (e) {
     if (msg) {
@@ -4136,18 +4143,23 @@ async function triggerAuroraPullSync() {
     const data = await res.json();
     if (res.ok && data.ok) {
       applyServerState(data.state);
+      await loadLeaderboards();
       updateAuroraConnectionUI();
       renderListsSection();
       renderLogbookSection();
       renderClimbList();
+      renderHeaderActiveClimb();
+      renderBetaAndComparator();
       const pushed = data.pushed_logs || 0;
       const pulled = data.added_logs || 0;
       const failed = data.failed_logs || 0;
+      const betaSynced = data.beta_links_synced || 0;
+      const betaSuffix = betaSynced > 0 ? ` · ${betaSynced.toLocaleString()} beta links` : "";
       if (failed > 0) {
         const firstErr = (data.push_errors && data.push_errors[0]) ? ` (${data.push_errors[0]})` : "";
-        showToast(`⚠️ Pushed ${pushed}, pulled ${pulled}, failed ${failed}${firstErr}`);
-      } else if (pushed > 0 || pulled > 0) {
-        showToast(`✓ 2-Way Tension Sync: pushed ${pushed} local ${pushed === 1 ? "log" : "logs"} & pulled ${pulled} new ${pulled === 1 ? "log" : "logs"} (${data.synced_circuits} circuits)!`);
+        showToast(`⚠️ Pushed ${pushed}, pulled ${pulled}, failed ${failed}${betaSuffix}${firstErr}`);
+      } else if (pushed > 0 || pulled > 0 || betaSynced > 0) {
+        showToast(`✓ 2-Way Tension Sync: pushed ${pushed} local ${pushed === 1 ? "log" : "logs"} & pulled ${pulled} new ${pulled === 1 ? "log" : "logs"} (${data.synced_circuits} circuits${betaSuffix})!`);
       } else {
         showToast(`✓ Up to date with Tension App — all local logs pushed & 0 new remote logs (${data.synced_circuits} circuits)!`);
       }
